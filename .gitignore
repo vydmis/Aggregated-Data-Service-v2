@@ -1,0 +1,11 @@
+﻿################################################################################
+# This .gitignore file was automatically created by Microsoft(R) Visual Studio.
+################################################################################
+
+/.vs
+/AggregatedDataDomain/bin/Debug/net8.0
+/AggregatedDataDomain/obj
+/AggregatedDataInfrastructure/bin/Debug/net8.0
+/AggregatedDataInfrastructure/obj
+/AggregatedDataService/bin/Debug/net8.0
+/AggregatedDataService/obj

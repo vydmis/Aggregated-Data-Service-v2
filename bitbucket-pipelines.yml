@@ -1,0 +1,158 @@
+pipelines:
+  branches:
+    main:
+      - step:
+          name: Build & push .NET app to DOCR
+          runs-on: [ self.hosted, linux, ci.nodepool, autoscaler.created ]
+          image: docker:25.0.5
+          services: [ docker ]
+          script:
+            - |
+              set -euo pipefail
+
+              export DOCKER_HOST=tcp://localhost:2375
+              unset DOCKER_TLS_VERIFY DOCKER_CERT_PATH || true
+              export DOCKER_BUILDKIT=1
+
+              : "${DOCR_REGISTRY:?Missing DOCR_REGISTRY}"
+              : "${DOCR_NAMESPACE:?Missing DOCR_NAMESPACE}"
+              : "${DOCR_TOKEN:?Missing DOCR_TOKEN}"
+              : "${BITBUCKET_COMMIT:?Missing BITBUCKET_COMMIT}"
+              : "${IMAGE_REPO:?Missing IMAGE_REPO}"
+              : "${DOCR_USERNAME:=doctl}"
+
+              FULL_IMAGE="${DOCR_REGISTRY}/${DOCR_NAMESPACE}/${IMAGE_REPO}"
+              SHA7="${BITBUCKET_COMMIT:0:7}"
+              DEPLOY_TAG="app-${SHA7}"
+              CACHE_TAG="buildcache"
+
+              echo "Logging in to ${DOCR_REGISTRY}..."
+              printf '%s' "$DOCR_TOKEN" | docker login "$DOCR_REGISTRY" -u "$DOCR_USERNAME" --password-stdin
+
+              if docker manifest inspect "${FULL_IMAGE}:${DEPLOY_TAG}" >/dev/null 2>&1; then
+                echo "Image already exists: ${FULL_IMAGE}:${DEPLOY_TAG} — skipping build."
+                exit 0
+              fi
+
+              docker pull "${FULL_IMAGE}:${CACHE_TAG}" || true
+
+              if [ ! -f Dockerfile ]; then
+                echo "ERROR: Dockerfile not found."
+                exit 1
+              fi
+
+              : "${API_KEY:?Missing API_KEY}"
+              : "${UC_KEY:?Missing UC_KEY}"
+              : "${UC_KEY_UVIT:?Missing UC_KEY_UVIT}"
+              : "${UC_KEY_PRN:?Missing UC_KEY_PRN}"
+              : "${UC_KEY_PAW:?Missing UC_KEY_PAW}"
+              : "${UC_KEY_LHP:?Missing UC_KEY_LHP}"
+
+              echo "Building Docker image..."
+              docker build \
+                --build-arg API_KEY="$API_KEY" \
+                --build-arg UC_KEY="$UC_KEY" \
+                --build-arg UC_KEY_UVIT="$UC_KEY_UVIT" \
+                --build-arg UC_KEY_PRN="$UC_KEY_PRN" \
+                --build-arg UC_KEY_PAW="$UC_KEY_PAW" \
+                --build-arg UC_KEY_LHP="$UC_KEY_LHP" \
+                --cache-from="${FULL_IMAGE}:${CACHE_TAG}" \
+                -t "${FULL_IMAGE}:${DEPLOY_TAG}" \
+                -t "${FULL_IMAGE}:${CACHE_TAG}" \
+                .
+
+              echo "Pushing image tags..."
+              docker push "${FULL_IMAGE}:${DEPLOY_TAG}"
+              docker push "${FULL_IMAGE}:${CACHE_TAG}"
+
+              docker builder prune -af || true
+
+              echo "Build & push complete."
+
+      - step:
+          name: Cleanup old DOCR digests
+          runs-on: [ self.hosted, linux, ci.nodepool, autoscaler.created ]
+          image: 
+            name: registry.digitalocean.com/ib-global-registry/alpine:3.20
+            username: $DOCR_USERNAME
+            password: $DOCR_READ_TOKEN
+          script:
+            - |
+              set -euo pipefail
+
+              : "${DOCR_NAMESPACE:?Missing DOCR_NAMESPACE}"
+              : "${DOCR_TOKEN:?Missing DOCR_TOKEN}"
+              : "${IMAGE_REPO:?Missing IMAGE_REPO}"
+
+              KEEP="${KEEP_DIGESTS:-3}"
+
+              echo "Installing doctl…"
+              apk add --no-cache curl
+              DOCTL_VERSION="1.146.0"
+              curl -sL "https://github.com/digitalocean/doctl/releases/download/v${DOCTL_VERSION}/doctl-${DOCTL_VERSION}-linux-amd64.tar.gz" \
+                | tar -xz
+              mv doctl /usr/local/bin/doctl
+
+              doctl auth init -t "${DOCR_TOKEN}"
+
+              echo "Getting newest ${KEEP} app-* tags…"
+
+              # Extract ONLY valid sha256 digests, regardless of column order
+              KEEP_DIGESTS_SET="$(
+                doctl registries repository list-tags "${DOCR_NAMESPACE}" "${IMAGE_REPO}" --no-header \
+                | grep '^app-' \
+                | grep -o 'sha256:[0-9a-f]\{64\}' \
+                | head -n "$KEEP" \
+                | sort -u
+              )"
+
+              # SAFETY GUARDS
+              if [ -z "$KEEP_DIGESTS_SET" ]; then
+                echo "ERROR: keep-set empty — aborting."
+                exit 1
+              fi
+
+              if printf '%s\n' "$KEEP_DIGESTS_SET" | grep -v '^sha256:' >/dev/null; then
+                echo "ERROR: keep-set contains invalid digests — aborting."
+                printf '%s\n' "$KEEP_DIGESTS_SET"
+                exit 1
+              fi
+
+              echo "Keep digests:"
+              printf '%s\n' "$KEEP_DIGESTS_SET"
+
+              echo "Listing ALL manifests…"
+              ALL_DIGESTS="$(
+                doctl registries repository list-manifests "${DOCR_NAMESPACE}" "${IMAGE_REPO}" --no-header \
+                | grep -o 'sha256:[0-9a-f]\{64\}' \
+                | sort -u
+              )"
+
+              if [ -z "$ALL_DIGESTS" ]; then
+                echo "No manifests found."
+                exit 0
+              fi
+
+              echo "Computing delete set…"
+              TO_DELETE="$(
+                comm -23 \
+                  <(printf '%s\n' "$ALL_DIGESTS") \
+                  <(printf '%s\n' "$KEEP_DIGESTS_SET") \
+                || true
+              )"
+
+              if [ -z "$TO_DELETE" ]; then
+                echo "Nothing to delete."
+                exit 0
+              fi
+
+              echo "Deleting old manifests…"
+              for pass in 1 2; do
+                echo "Pass $pass"
+                printf '%s\n' "$TO_DELETE" | while read -r d; do
+                  echo " - delete ${DOCR_NAMESPACE}/${IMAGE_REPO}@${d}"
+                  doctl registries repository delete-manifest "${DOCR_NAMESPACE}" "${IMAGE_REPO}" "$d" --force || true
+                done
+              done
+
+              echo "Cleanup finished."
